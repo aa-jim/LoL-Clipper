@@ -1,0 +1,109 @@
+# ============================================================================
+# LoL Auto-Shorts — configuration
+# Storage policy: code + caches + temp live on D:, media lives on E:, C: untouched.
+# ============================================================================
+
+paths:
+  project_root: .
+  bin_dir: bin            # portable ffmpeg/ffprobe live here
+  input_vods: E:/LoL-VODs
+  output_shorts: E:/LoL-Shorts
+  work_dir: temp          # ephemeral (D:), cleaned per run
+  cache_dir: .cache       # caches/models (D:)
+
+ffmpeg:
+  ffmpeg: bin/ffmpeg.exe
+  ffprobe: bin/ffprobe.exe
+  encoder: libx264        # CPU default. 'h264_amf' optional (test first). No NVENC here.
+  crf: 20
+  preset: fast
+  audio_rate: 16000
+
+# Actual resolution/fps are auto-detected with ffprobe; these are fallbacks only.
+source:
+  width: 1920
+  height: 1080
+  fps: 30
+
+layout:
+  output_width: 1080
+  output_height: 1920
+  gameplay_panel: [1080, 1420]   # top tracked gameplay panel (w,h)
+  fullframe_crop: [1080, 1920]   # if gameplay fills the entire frame
+  clarity_zoom: true             # derive crop from panel aspect (sharper than blind 9:16)
+
+facecam:
+  enabled: false
+  # Source-pixel box of the streamer cam overlay. Fill in to enable.
+  x: 0
+  y: 0
+  w: 0
+  h: 0
+
+colorblind_mode: false
+hook_banner_seconds: 3
+
+detection:
+  audio_window_s: 1.0
+  rolling_window_s: 60
+  percentile: 90
+  banner_roi: [0.35, 0.12, 0.65, 0.28]   # normalized x1,y1,x2,y2
+  killfeed_roi: [0.78, 0.08, 0.99, 0.25]
+  sample_fps: 0.66
+  merge_gap_s: 25
+  pad_before_s: 25
+  pad_after_s: 12
+  min_clip_s: 30
+  max_clip_s: 60
+
+tracking:
+  enabled: true
+  mode: smart                 # off | smart | always (smart=action-gated, fallback to center)
+  long_range: true
+  center_radius_px: 400
+  ease_frames: 15
+  hold_s: 1.8
+  smoothing: one_euro         # one_euro | gaussian
+  max_offset_x: 140           # max horizontal pan from center (px, source)
+  max_offset_y: 60            # max vertical pan from center (px, source)
+  deadzone_x: 28
+  deadzone_y: 18
+  action_window_s: 6.0        # allow movement near kill/action timestamps
+
+captions:
+  enabled: true
+  model: tiny                 # tiny | base
+  margin_v: 600
+  font_size: 68
+  active_color: "&H0000FFFF"  # ASS is BGR: yellow
+  font: "Montserrat ExtraBold"
+  max_words_per_line: 4
+
+ai:
+  model: opencode/deepseek-v4.1-flash-free
+  fallbacks:
+    - ollama-cloud/glm-5.3-flash
+    - opencode/hy4-flash-free
+  min_score: 5
+
+riot:
+  enabled: true
+  api_key_env: RIOT_API_KEY
+  platform: sg2               # your LoL shard
+  routing: sea                # Match-V5 routing (SG2 matches resolve here)
+  account_routing: asia       # Account-V1 routing (sea returns 403 for this account)
+  streamer_riot_id: "Ashborn#aajim"
+  streamer_puuid: "xYyOLap-6Uvx1766v30n6t3q8LS4BH7NvRJPFZl0MEDbKZD1XOj0eWz7d-eu359vOOUs20kMOYKJYA"
+  queues: [400, 420, 440, 480]  # Draft / Ranked Solo / Ranked Flex / Swiftplay
+  clock_offset_s: null          # null = auto from YouTube/yt-dlp anchor
+  cache_minutes: 1440
+
+youtube:
+  anchor_mode: auto           # auto | api | page | none
+
+ytdlp:
+  format: "bv*[height<=1080]+ba/b[height<=1080]"
+  merge: mp4
+
+logs:
+  level: INFO

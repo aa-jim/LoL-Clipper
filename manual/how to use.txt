@@ -1,0 +1,167 @@
+LoL Auto-Shorts - How to Use
+============================
+
+This tool turns a long League of Legends VOD into short vertical (9:16) clips.
+It uses the YouTube stream start time + Riot match data to find real fight moments.
+
+IMPORTANT FOLDERS
+- Project/code: D:\Projects\LoL-Editor
+- Put downloaded VODs in: E:\LoL-VODs
+- Finished Shorts are saved to: E:\LoL-Shorts
+- Temp/cache files stay on D: (automatic)
+
+Before you start
+- Open PowerShell in: D:\Projects\LoL-Editor
+- Make sure your Riot API key is set in the .env file (RIOT_API_KEY=...).
+- You still need the VOD downloaded locally. The YouTube link/ID is used for timing alignment.
+
+--------------------------------------------------
+1) DOWNLOAD A VOD WITH YT-DLP
+--------------------------------------------------
+Use this to download a YouTube VOD into E:\LoL-VODs.
+(Temp download files are kept on D:, not C:)
+
+Command (copy/paste, then replace VIDEO_ID_OR_URL):
+
+.venv\Scripts\python.exe -m yt_dlp `
+  -f "bestvideo[height<=1080]+bestaudio/best[height<=1080]" `
+  --merge-output-format mp4 `
+  --ffmpeg-location "D:\Projects\LoL-Editor\bin" `
+  -P "home:E:\LoL-VODs" `
+  -P "temp:D:\Projects\LoL-Editor\temp\yt-dlp" `
+  -o "%(title)s [%(id)s].%(ext)s" `
+  "https://www.youtube.com/watch?v=VIDEO_ID"
+
+Example:
+
+.venv\Scripts\python.exe -m yt_dlp `
+  -f "bestvideo[height<=1080]+bestaudio/best[height<=1080]" `
+  --merge-output-format mp4 `
+  --ffmpeg-location "D:\Projects\LoL-Editor\bin" `
+  -P "home:E:\LoL-VODs" `
+  -P "temp:D:\Projects\LoL-Editor\temp\yt-dlp" `
+  -o "%(title)s [%(id)s].%(ext)s" `
+  "https://www.youtube.com/watch?v=75hI5d12g0A"
+
+After download, verify the file has VIDEO (not audio-only):
+.venv\Scripts\python.exe scripts/inspect_vod.py "E:\LoL-VODs\YOUR_FILE.mp4"
+
+You should see width/height/fps/codec filled in (not None).
+
+Notes:
+- --ffmpeg-location is important (this project uses ffmpeg in D:\Projects\LoL-Editor\bin). Without it, yt-dlp may download video/audio separately and not merge them.
+- Keep the [VIDEO_ID] in the filename. It helps the tool detect the YouTube ID automatically.
+- After download, you will use the local .mp4 (or .webm) file path.
+- If you accidentally get an audio-only file (filename like .f251.webm, or inspect shows width/height None), delete it and redownload.
+- If the command picks the wrong format, run: .venv\Scripts\python.exe -m yt_dlp -F "https://www.youtube.com/watch?v=VIDEO_ID" then ask for help choosing a format.
+
+--------------------------------------------------
+2) GET CLIPS FROM THE CLI (COMMAND LINE)
+--------------------------------------------------
+Run these from: D:\Projects\LoL-Editor
+
+A. Quick check (recommended)
+   - Check Riot key works:
+     .venv\Scripts\python.exe scripts/test_riot_key.py
+
+   - Check disk space:
+     .venv\Scripts\python.exe scripts/check_space.py 5
+
+B. See which games match the VOD (align)
+   Replace the VOD path and YouTube ID with yours:
+
+   .venv\Scripts\python.exe scripts/cli.py align "E:\LoL-VODs\YOUR_VOD_FILE.mp4" YOUTUBE_ID
+
+   Example:
+   .venv\Scripts\python.exe scripts/cli.py align "E:\LoL-VODs\League of Legends - Day 3 [75hI5d12g0A].mp4" 75hI5d12g0A
+
+C. Make the best clip (main command)
+   This finds the best highlight and renders a vertical Short:
+
+   .venv\Scripts\python.exe scripts/cli.py render "E:\LoL-VODs\YOUR_VOD_FILE.mp4" YOUTUBE_ID --window 45 --top 1 --tracking
+
+   Example:
+   .venv\Scripts\python.exe scripts/cli.py render "E:\LoL-VODs\League of Legends - Day 3 [75hI5d12g0A].mp4" 75hI5d12g0A --window 45 --top 1 --tracking
+
+   Output goes to: E:\LoL-Shorts
+
+Useful options:
+- --no-captions      = faster (skip captions)
+- --tracking         = follow action (recommended)
+- --no-tracking      = fixed center crop
+- --window 45        = clip length in seconds (30-60 is typical)
+- --top 1            = render only the best clip (use 2/3 for more)
+- --all              = render one clip for every aligned game
+- --encoder h264_amf = use AMD encoder (faster on supported PCs)
+                      (default is libx264)
+
+D. Render with captions (better quality captions)
+   1. Open config.yaml and set:
+      captions:
+        model: base
+      (base is more accurate than tiny, but slower; first run downloads the model to D:)
+   2. Run the same render command WITHOUT --no-captions:
+
+      .venv\Scripts\python.exe scripts/cli.py render "E:\LoL-VODs\YOUR_VOD_FILE.mp4" YOUTUBE_ID --window 45 --top 1 --tracking
+
+E. Rank clips without rendering (preview)
+   .venv\Scripts\python.exe scripts/cli.py curate "E:\LoL-VODs\YOUR_VOD_FILE.mp4" YOUTUBE_ID --window 45 --top 5
+
+F. Batch mode (process a whole folder of VODs)
+   If filenames include [YOUTUBE_ID], the tool can detect the ID automatically:
+
+   .venv\Scripts\python.exe scripts/cli.py batch "E:\LoL-VODs" --window 45 --top 1 --tracking --no-captions
+
+G. Check the finished video
+   .venv\Scripts\python.exe scripts/inspect_vod.py "E:\LoL-Shorts\YOUR_OUTPUT_FILE.mp4"
+
+--------------------------------------------------
+3) USE THE GUI (EASIEST WAY)
+--------------------------------------------------
+A. Start the GUI
+   In PowerShell (from D:\Projects\LoL-Editor):
+
+   .venv\Scripts\python.exe scripts/gui.py
+
+B. Open it in your browser
+   Go to: http://127.0.0.1:7860
+
+C. Fill in the fields
+   - VOD path (mp4): the local VOD file path
+       Example: E:\LoL-VODs\League of Legends - Day 3 [75hI5d12g0A].mp4
+
+   - YouTube URL/ID (stream anchor): the YouTube ID or full URL
+       Example: 75hI5d12g0A
+
+   - Clip window (s): how long the clip should be (45 is a good default)
+
+   - Render top N: how many clips to render (1 = best clip only)
+
+   - Tracking:
+       Config default / Force on / Force off
+       (Config default is recommended = smart/action-gated. Use Force off for safest static framing.)
+
+   - No captions: check this to skip captions (faster)
+
+D. Buttons
+   - Align & Rank: checks the VOD and shows ranked highlight candidates in the table.
+                   (This does NOT render yet.)
+   - Render: creates the Short(s). Progress appears in the "Render log".
+             Finished files are saved to E:\LoL-Shorts.
+
+E. Simple GUI workflow
+   1. Enter VOD path
+   2. Enter YouTube ID
+   3. Click "Align & Rank" and confirm candidates look right
+   4. Click "Render"
+   5. Open E:\LoL-Shorts to view the result
+
+--------------------------------------------------
+TROUBLESHOOTING / TIPS
+--------------------------------------------------
+- "No fully-inside games..." usually means the YouTube ID/anchor is wrong, or the VOD does not cover that match.
+- If the Riot key is expired, run: .venv\Scripts\python.exe scripts/test_riot_key.py
+- Captions not accurate? Set captions.model to "base" (or "small") in config.yaml.
+- Facecam is disabled for now (left out on purpose).
+- Do not delete the temp folder while a render is running.
+- The tool does not upload to YouTube; it only creates the video file.

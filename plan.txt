@@ -1,0 +1,146 @@
+================================================================================
+PROJECT BLUEPRINT: OPENCODE AUTO-SHORTS ENGINE (LEAGUE OF LEGENDS EDITION)
+================================================================================
+Goal: Build a local CLI + lightweight Web GUI tool driven by OpenCode free models
+      (e.g., DeepSeek V4.1 Flash, GLM 5.3 Flash) that ingests 1-3 hour League of
+      Legends stream VODs, detects clutch/epic plays, dynamically tracks the
+      player champion and long-range enemy hits/kills, and outputs 30-60s
+      vertical (9:16) YouTube Shorts with captions.
+
+--------------------------------------------------------------------------------
+1. SYSTEM ARCHITECTURE & TECH STACK
+--------------------------------------------------------------------------------
+- AI Orchestration: OpenCode CLI / Agent Skills (free cloud models for script
+  generation, highlight ranking, hook title writing, and camera-pan JSON plans).
+- Interface Layer:
+  * CLI: Typer / Rich (for batch processing & headless automation).
+  * Local GUI: Gradio or Streamlit (single-file web UI to upload VODs, tune
+    facecam coordinates, preview detected clips, and trigger rendering).
+- Computer Vision & Dynamic Camera Tracking:
+  * OpenCV (cv2) + Ultralytics YOLOv8 (nano/custom LoL champion & HP bar model)
+  * Color/Template HSV Masking (detects green/teal ally HP bar vs. red enemy HP
+    bar, plus floating red damage numbers & kill feed banners).
+  * Kalman Filter / One-Euro Filter (smooths camera pan/zoom trajectories so
+    vertical 9:16 crop doesn't jitter violently).
+- Audio & Speech Processing:
+  * Librosa / Pydub (RMS energy spike detection for hype mic reactions).
+  * Faster-Whisper (local GPU/CPU transcription for captions & context).
+- Video Composition & Rendering:
+  * FFmpeg (hardware-accelerated NVENC/VideoToolbox slicing & encoding).
+  * MoviePy / OpenCV Frame Writer (compositing 9:16 dynamic crop + facecam +
+    blurred background + ASS/SRT burned-in captions).
+
+--------------------------------------------------------------------------------
+2. FOLDER STRUCTURE
+--------------------------------------------------------------------------------
+lol-shorts-ai/
+├── opencode.json               # OpenCode config pointing to free models
+├── .opencode/skills/
+│   └── lol-editor/SKILL.md     # Agent instructions for OpenCode editing workflow
+├── app_gui.py                  # Lightweight Gradio/Streamlit local GUI
+├── cli.py                      # Command-line interface entry point
+├── config.yaml                 # Stream resolution, facecam box, zoom settings
+├── core/
+│   ├── 1_ingest_detect.py      # Audio spike + Kill-banner OCR + Riot API sync
+│   ├── 2_ai_curator.py         # Sends short transcripts/events to OpenCode model
+│   ├── 3_dynamic_tracker.py    # Champion tracking & long-range hit camera pan
+│   ├── 4_caption_engine.py     # Faster-Whisper word-level timestamps -> .ass
+│   └── 5_render_short.py       # Assembles 1080x1920 vertical video via FFmpeg
+├── input_vods/                 # Drop 1-3 hr stream recordings here
+├── temp/                       # Extracted candidate clips & tracking JSONs
+└── output_shorts/              # Final 30-60s YT Shorts (.mp4 + metadata.txt)
+
+--------------------------------------------------------------------------------
+3. STEP-BY-STEP IMPLEMENTATION PHASES
+--------------------------------------------------------------------------------
+
+PHASE 1: ENVIRONMENT & OPENCODE SETUP (Day 1)
+1. Install Python 3.10+, FFmpeg (with system PATH), and OpenCode CLI.
+2. Create project folder `lol-shorts-ai` and install dependencies:
+   pip install opencv-python-headless ultralytics faster-whisper librosa
+   pip install easyocr moviepy typer rich gradio pydantic pyyaml
+3. Configure `.opencode/skills/lol-editor/SKILL.md` so OpenCode knows how to
+   invoke the pipeline modules, inspect tracking JSONs, and debug FFmpeg flags.
+
+PHASE 2: MULTI-SIGNAL HIGHLIGHT DETECTION (Day 2)
+*Challenge: Never feed a 3-hour video directly to an LLM.*
+1. Audio Hype Scanner: Slice audio into 1-second chunks; flag windows where
+   microphone/game RMS volume exceeds the rolling 90th percentile.
+2. Visual Kill & Event Detector: Sample 1 frame every 1.5 seconds in the top-center
+   announcer zone and top-right kill feed:
+   - Detect LoL announcer banners ("Double Kill", "Triple", "Quadra", "Penta",
+     "Shutdown", "Ace") via EasyOCR / template matching.
+   - Optional: Query Riot Match-v5 Timeline API using match ID to pull exact
+     millisecond timestamps of player kills, assists, and multi-kills.
+3. Merge overlapping timestamps into 30-60 second candidate windows (pad 20-35s
+   before the peak action for buildup + 10-15s after for reaction).
+4. Export each candidate to `temp/clip_XX.mp4` (fast `-c copy` stream cut).
+
+PHASE 3: AI CURATION VIA OPENCODE FREE MODELS (Day 3)
+1. Run `faster-whisper` (tiny/base model) on the 15-20 candidate clips only.
+2. Pass a compact JSON summary (transcript + kill count + audio hype score) to
+   OpenCode's free model (e.g., DeepSeek V4.1 Flash / GLM 5.3 Flash).
+3. Prompt the model to:
+   - Score each clip (1-10) on entertainment/clutch value.
+   - Trim exact start/end timestamps to hit the ideal 35-55s pacing.
+   - Generate a punchy 3-word on-screen hook title and YouTube Shorts title/tags.
+
+PHASE 4: SMART CHAMPION & LONG-RANGE HIT CAMERA TRACKING (Days 4-5)
+*Core requirement: Keep player champ centered in 9:16 crop, but smoothly pan to
+enemies when landing long-range skillshots/snipes/ults or getting off-screen kills.*
+1. Virtual 9:16 Viewport Setup:
+   - For a 1920x1080 source frame, a 9:16 gameplay window is ~608x1080 (or zoomed
+     850x1511 scaled to 1080x1920 for clearer UI/skillshot visibility).
+2. Primary Target Lock (Player Champion):
+   - Use HSV color thresholding + template matching to locate the player's
+     distinctive self-health bar (bright green/gold/teal depending on colorblind
+     mode) and center the virtual camera box (x_center, y_center) on it.
+   - Fallback: If player HP bar is temporarily obscured by particle effects,
+     hold last known coordinates or track center-of-mass of active spell VFX.
+3. Secondary Event Trigger (Long-Range Hits & Off-Screen Kills):
+   - Monitor two signals outside the player's immediate center radius (>400px):
+     a) Sudden drop in a red enemy HP bar + floating red/crit damage numbers.
+     b) Kill-feed icon appearance showing the player's champion portrait killing
+        an enemy portrait.
+   - When triggered:
+     * Interpolate camera center smoothly (using cubic ease-in-out over 12-18
+       frames) from the player champion to the enemy impact/death coordinates.
+     * Hold on the enemy death/impact for 1.5 - 2.5 seconds so viewers see the
+       long-range shot land (e.g., Jinx/Ezreal/Lux/Ziggs ult or Xerath snipe).
+     * Smoothly pan back to the player champion's live coordinates.
+4. Trajectory Smoothing:
+   - Apply a One-Euro Filter or moving-average spline across all per-frame
+     (x_center, y_center) coordinates to eliminate micro-shakes.
+   - Clamp bounding box edges so the crop never goes outside [0, 1920].
+
+PHASE 5: VERTICAL LAYOUT & AUTO-CAPTIONS (Day 6)
+1. Layout Composition (1080x1920):
+   - Top/Main Layer (1080x1420): Dynamically tracked gameplay crop.
+   - Bottom Layer (1080x500): Cropped streamer facecam (configured once in
+     `config.yaml` via x, y, w, h) OR blurred zoomed gameplay fill if no cam.
+   - Top Overlay: Bold 3-word hook banner for the first 3 seconds.
+2. Dynamic Captions:
+   - Generate `.ass` subtitle file with word-by-word highlighting (yellow/green
+     active word pop) positioned at y=1320 (safe zone above Shorts UI buttons).
+3. Render final `.mp4` using FFmpeg (`h264_nvenc` or `libx264 -crf 20`).
+
+PHASE 6: CLI & LOCAL GUI WRAPPER (Day 7)
+1. CLI (`cli.py`):
+   - Command: `python cli.py process --vod input_vods/stream1.mp4 --max-shorts 5`
+   - Flags: `--no-cam`, `--track-long-range/--no-track-long-range`, `--model`
+2. Local GUI (`app_gui.py` using Gradio):
+   - Tab 1 (Setup): Upload VOD / paste folder path, draw/enter facecam box,
+     select colorblind mode (green vs. yellow self HP bar).
+   - Tab 2 (Review Candidates): Preview AI-selected clips, tweak start/end
+     sliders, toggle long-range enemy camera pan on/off per clip.
+   - Tab 3 (Export): Batch render Shorts and copy generated titles/hashtags.
+
+--------------------------------------------------------------------------------
+4. OPENCODE PROMPT TEMPLATE TO KICKSTART BUILD
+--------------------------------------------------------------------------------
+Once the folder is created, run OpenCode in the terminal and paste:
+
+"Read .opencode/skills/lol-editor/SKILL.md and build Phase 1 and Phase 2 first.
+Write core/1_ingest_detect.py to scan a 1080p League of Legends MP4 for audio
+spikes and LoL kill-banner text, outputting candidate 45-second clips to temp/."
+================================================================================

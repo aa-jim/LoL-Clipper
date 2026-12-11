@@ -1,0 +1,28 @@
+# --- Secrets (never commit) ---
+.env
+keys/
+.env.local
+
+# --- Heavy / generated media & caches (keep off C:, never commit) ---
+input_vods/
+output_shorts/
+temp/
+.cache/
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.ass
+*.srt
+*.json.tmp
+
+# --- Python ---
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- Tool artifacts ---
+bin/
+*.log

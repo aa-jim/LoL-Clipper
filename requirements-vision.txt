@@ -1,0 +1,4 @@
+# Optional heavy vision (M5 tracking). Install torch CPU first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+ultralytics>=8.1
+easyocr>=1.7

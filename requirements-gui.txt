@@ -1,0 +1,2 @@
+# Local web GUI (M6).
+gradio>=4.0

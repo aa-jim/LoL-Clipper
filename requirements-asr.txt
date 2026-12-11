@@ -1,0 +1,2 @@
+# Speech-to-text for captions (M3+). CPU int8.
+faster-whisper>=1.0

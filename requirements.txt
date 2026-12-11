@@ -1,0 +1,12 @@
+# Core pipeline (install first). No torch needed for M0-M3.
+numpy>=1.26
+opencv-python-headless>=4.9
+soundfile>=0.12
+requests>=2.31
+PyYAML>=6.0
+python-dotenv>=1.0
+typer>=0.12
+rich>=13.7
+pydantic>=2.6
+yt-dlp>=2024.1.0
+pillow>=10.0
