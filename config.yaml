@@ -31,6 +31,7 @@ layout:
   gameplay_panel: [1080, 1420]   # top tracked gameplay panel (w,h)
   fullframe_crop: [1080, 1920]   # if gameplay fills the entire frame
   clarity_zoom: true             # derive crop from panel aspect (sharper than blind 9:16)
+  crop_mode: center             # center (1080x1420 panel) | medium (1080x1215) | wide (1080x1080 square panel = widest visible area)
 
 facecam:
   enabled: false
@@ -57,7 +58,7 @@ detection:
   max_clip_s: 60
 
 tracking:
-  enabled: true
+  enabled: false              # default static crop; enable for action-follow panning
   mode: smart                 # off | smart | always (smart=action-gated, fallback to center)
   long_range: true
   center_radius_px: 400
@@ -95,7 +96,11 @@ riot:
   streamer_riot_id: "Ashborn#aajim"
   streamer_puuid: "xYyOLap-6Uvx1766v30n6t3q8LS4BH7NvRJPFZl0MEDbKZD1XOj0eWz7d-eu359vOOUs20kMOYKJYA"
   queues: [400, 420, 440, 480]  # Draft / Ranked Solo / Ranked Flex / Swiftplay
-  clock_offset_s: null          # null = auto from YouTube/yt-dlp anchor
+  clock_offset_s: 11.0          # in-game 0:00 lands this many seconds after Riot's gameStartTimestamp (loading time). Measured on Day 2/3 (~10-11.5s)
+  loading_offset_s: 60.0        # fallback only: gameCreation + this = estimated 0:00 when no start is known (spread 20-110s -> flagged needs_review)
+  extra_match_ids: []           # match ids to align even if Riot's by-puuid list omits them (e.g. SG2_188469632)
+  match_start_overrides:        # exact starts for client-only matches (ISO UTC of in-game 0:00 per Riot semantics)
+    SG2_188469632: "2026-12-07T22:10:12Z"   # Day 2 19/3/2 Caitlyn; clock read at VOD 1900=2:35 -> 0:00 @ 1745s
   cache_minutes: 1440
 
 youtube:
