@@ -60,3 +60,48 @@ Record real commands run and outcomes. Never record secret values.
 - Multi-VOD batch on >1 real VOD (logic verified on 1-VOD folder).
 - Model-based scoring with an actual local Ollama model available.
 - Motion tracking on non-LoL / heavily HUD-occluded scenes (tuned for subtle horizontal pan).
+
+## Archive / timing / classifier (2026-12-12)
+- [PASS] `python -m py_compile core\riot_archive.py core\lcu.py core\riot_client.py core\align.py scripts\archive_matches.py scripts\cli.py scripts\gui.py` -> COMPILE OK.
+- [PASS] `python scripts\archive_matches.py --list` -> `archive: D:\Projects\LoL-Editor\.cache\riot\archive` / `0 game(s)`.
+- [PASS] `python scripts\archive_matches.py --no-lcu --days 30` -> `migrated .cache/riot -> archive: 6 match(es), 6 timeline(s)`; `riot history: 15 match(es)`; `ARCHIVE DONE: captured=9 skipped=6 failed=0`; archive now 15 games with timelines.
+- [PASS] `python scripts\cli.py align "E:\LoL-VODs\League of Legends - Day 2 [bPH7VatSZtw].mp4" bPH7VatSZtw --match-id SG2_188469632` -> `WARN skipping SG2_188469632: HTTP 404`; `WARNING: no Riot match covers VOD 1525-3742s (2217s gap)`; games `SG2_188467536 434.8-1524.8s`, `SG2_188471128 3741.9-5497.9s`; `clock_offset=+11.0s`.
+- [PASS] Classifier dump (inline script): game 1 `1063.2 Shutdown`, `1066.6 Double Kill` (multi=2, streak=2); game 3 `736.6/1051.9/1488.3 Double Kill`, `1613.1 Killing Spree + Shutdown`.
+- [PASS] `python scripts\cli.py curate ... day2 ... --top 12` -> 6 ranked candidates; top `[Double Kill] SG2_188467536 Caitlyn vod=1477-1522s value=4.8`, then 3 Master Yi doubles (4455/4769/5205s).
+- [PASS] `python scripts\cli.py render ... day2 --top 1 --window 45 --no-captions --no-tracking --crop-mode wide --out-dir temp\verify_timing` -> `temp\verify_timing\SG2_188467536_Caitlyn_DoubleKill_45s.mp4`.
+- [PASS] `python scripts\inspect_vod.py temp\verify_timing\SG2_188467536_Caitlyn_DoubleKill_45s.mp4` -> 1080x1920, 30fps, 45.0s, h264, has_audio=True.
+- [PASS] Frame at local 24s (`temp\verify_timing\frame_24.jpg`) shows the in-game `DOUBLE KILL!` banner, confirming the +11s offset puts the payoff inside the clip.
+- [PASS] GUI analyze path (no server): `from scripts.gui import analyze` on Day 2 -> 6 rows; status includes `offset=+11.0s` and the 1525–3742s coverage warning.
+
+### KNOWN
+- `SG2_188469632` (Day 2 19/3/2 Caitlyn) is absent from Match-V5 (HTTP 404 on sea/asia/americas/europe) and from the archive. Client was closed during this session, so LCU capture has not been exercised yet.
+- `wide` crop mode is a 1080x1080 square crop, not full source width (see note above).
+
+## Recovered game + always-on archiver (2026-12-12, session 5)
+- [PASS] `python -m py_compile core\champions.py core\lcu.py core\riot_archive.py core\riot_client.py core\align.py core\config_loader.py scripts\archive_matches.py scripts\cli.py scripts\gui.py` -> COMPILE OK.
+- [PASS] LCU capture (client open): `python scripts\archive_matches.py --match-id 188469632 --force` -> `client: https://127.0.0.1:50607`, `riot: HTTP 404`, `captured via lcu`; archive then had `SG2_188469632` with `timeline=True` (70 CHAMPION_KILL events, participantId 5 = `Ashborn#aajim`, 19/3/2, win, 1668s).
+- [PASS] HUD clock probe: `python scripts\probe_game_start.py --vod "...Day 2.mp4" --youtube bPH7VatSZtw --match-id SG2_188469632 --at 1900 --clock 2:35` -> `clock 2:35 = 155s at VOD 1900.0s`, `in-game 0:00 -> VOD 1745.0s`, `in-game 0:00 UTC = 2026-12-07T22:10:12+00:00`. Cross-check at VOD 2500 with `12:35` gives the same 1745.0s.
+- [PASS] `python scripts\archive_matches.py --apply-overrides` -> `SG2_188469632: start set from override`; `--reindex` -> `reindexed 26 match(es)`; `--list` -> `SG2_188469632 Caitlyn 19/3/2 start=2026-12-07T22:10:12+00:00 dur=1668 src=lcu timeline=True`.
+- [PASS] `python scripts\cli.py align "...Day 2..." bPH7VatSZtw` -> 3 games, no coverage warning: `434.8-1524.8s`, `1745.0-3413.0s` (conf 0.6, archived/override), `3741.9-5497.9s`; `clock_offset=+11.0s needs_review=False`.
+- [PASS] Override precedence via CLI: `... align "...Day 2..." bPH7VatSZtw --game-start SG2_188471128=3740` -> third game becomes `3740.0-5496.0s` (conf 0.6), i.e. `--game-start` beats Riot's value.
+- [PASS] Classifier on the recovered timeline (VOD s): First Blood 1847, Double 1850, Spree 1939, Rampage 2072, Unstoppable 2345, Dominating 2463, Double+Godlike 2473, Shutdown 2673, Double+Spree 2723, Unstoppable 2905, Dominating 2944, Double 3087, Triple 3095, Rampage 3201, Unstoppable+Shutdown 3229, Dominating 3304.
+- [PASS] `python scripts\cli.py curate "...Day 2..." bPH7VatSZtw --top 20` -> 13 candidates; top 3 all from the recovered game: `[Godlike]` 2446-2491s score 28.25, `[Triple Kill]` 3065-3110s 27.10, `[Double Kill]` 2697-2742s 23.64.
+- [PASS] `python scripts\cli.py render "...Day 2..." bPH7VatSZtw --top 2 --window 45 --no-captions --no-tracking --crop-mode wide --out-dir temp\verify_g2` -> `SG2_188469632_Caitlyn_Godlike_45s.mp4`, `SG2_188469632_Caitlyn_TripleKill_45s.mp4`.
+- [PASS] `python scripts\inspect_vod.py` on both -> 1080x1920, 30fps, 45.0s, h264, has_audio=True.
+- [PASS] Frames: `triple_30.jpg` (local 30s) shows `TRIPLE KILL!`; `godlike_27.jpg` (local 27s) shows `SHUT DOWN!` — both banners are inside the clip.
+- [PASS] Idempotent sweep with the client closed: `python scripts\archive_matches.py --days 30` -> `ARCHIVE DONE: captured=0 upgraded=0 skipped=15 failed=0`; archive = 26 matches, 26 with timelines.
+- [PASS] GUI analyze path (no server) resolves the same 3 games from `config.yaml` alone (no CLI overrides): 9 rows, `anchor=2026-12-07T21:41:18+00:00 (youtube) | offset=+11.0s | games=3 | ranked=9 | needs_review=False`, top 3 all `SG2_188469632`.
+- [PASS] Live-start capture unit check (mocked LiveClient `gameTime=420`): `capture_live_start` returned the game id and stored `now - 420`, i.e. implied game time 420s on read-back; test key removed afterwards.
+- [PASS] Autostart: `cmd /c scripts\install_archive_autostart.cmd` -> shortcut in `%APPDATA%\...\Startup`, watcher started; `.cache\logs\archive_watch.pid` holds the live PID and `.cache\logs\archive.log` shows `watching every 120s` + `riot history: 15 match(es)`.
+
+### KNOWN
+- `schtasks /Create /SC ONLOGON` is denied on this machine ("Access is denied"), so autostart uses a Startup-folder shortcut instead of a Scheduled Task. It still runs at logon, but only after the desktop appears.
+- Two `pythonw.exe` processes appear per watcher: the venv launcher shim plus the real interpreter. The single-instance lock is held by the real one, so a second launch exits cleanly.
+- `wide` mode leaves ~840px (44%) of blurred filler at the bottom when facecam and captions are both off — tracked as problem #8.
+
+
+## Output layout B + GUI help (2026-12-12)
+- [PASS] `.venv\Scripts\python.exe -m py_compile core\render.py scripts\cli.py scripts\gui.py` -> COMPILE OK.
+- [PASS] Path-layout smoke (no render): `clip_output_path('E:/LoL-Shorts','E:/LoL-VODs/League of Legends - Day 2 [bPH7VatSZtw].mp4',2,'SG2_188469632','Caitlyn','Triple Kill',45)` -> `E:\LoL-Shorts\League of Legends - Day 2 [bPH7VatSZtw]\02_SG2_188469632_Caitlyn\SG2_188469632_Caitlyn_TripleKill_45s.mp4`; no-label case -> `...\01_SG2_188467536_Caitlyn\SG2_188467536_Caitlyn_45s.mp4`; `vod_output_dir` -> `E:\LoL-Shorts\League of Legends - Day 2 [bPH7VatSZtw]`. Empty test folders removed after check.
+- [PASS] GUI build smoke: `from scripts.gui import build_ui; build_ui()` -> `UI BUILD OK` (Gradio accepted `info=` on inputs).
+- [NOT RUN] Full render into the new folder layout (path logic verified; next real render will confirm end-to-end).

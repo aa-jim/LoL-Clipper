@@ -11,10 +11,11 @@ import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from .config_loader import Config
+from .config_loader import Config, as_mapping
 from .ffmpeg_utils import ffprobe_media
+from .riot_archive import archive_root, entries_in_window
 from .riot_client import RiotClient, game_start_epoch, participant
 from .youtube_client import get_actual_start
 
@@ -44,6 +45,8 @@ class MatchMap:
     trimmed_start: bool = False
     trimmed_end: bool = False
     needs_review: bool = False
+    clock_offset_s: float = 0.0
+    coverage_warnings: list[str] = field(default_factory=list)
 
 
 def _iso(epoch: Optional[float]) -> Optional[str]:
@@ -52,16 +55,51 @@ def _iso(epoch: Optional[float]) -> Optional[str]:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
 
+def _parse_start_override(value: Any) -> Optional[float]:
+    """Accept an ISO timestamp, an epoch (seconds or ms), or VOD seconds."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number / 1000.0 if number > 1e11 else number
+    text = str(value).strip()
+    try:
+        number = float(text)
+    except ValueError:
+        pass
+    else:
+        return number / 1000.0 if number > 1e11 else number
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def align_vod(
     cfg: Config,
     vod_path: str | Path,
     youtube_ref: Optional[str] = None,
     puuid: Optional[str] = None,
     anchor_epoch: Optional[float] = None,
+    clock_offset_s: Optional[float] = None,
+    extra_match_ids: Optional[list[str]] = None,
+    game_start_overrides: Optional[dict[str, Any]] = None,
+    vod_start_overrides: Optional[dict[str, float]] = None,
 ) -> MatchMap:
     vod_path = str(vod_path)
     info = ffprobe_media(cfg.ffprobe_path(), vod_path)
     vod_duration = info.get("duration") or float(cfg.get("source.duration", 0) or 0)
+
+    # The in-game clock starts ~10-12s after Riot's `gameStartTimestamp`
+    # (loading/connection time), so naive mapping is always a few seconds
+    # early and clips cut the payoff. Config/CLI override wins; default 0
+    # keeps old behaviour for callers that pass an explicit value.
+    if clock_offset_s is None:
+        clock_offset_s = getattr(cfg.riot, "clock_offset_s", None)
+    try:
+        clock_offset_s = float(clock_offset_s or 0.0)
+    except (TypeError, ValueError):
+        clock_offset_s = 0.0
 
     # 1) anchor
     anchor_dt = None
@@ -91,23 +129,18 @@ def align_vod(
     key = os.environ.get(cfg.riot.api_key_env, "").strip()
     if not key:
         raise RuntimeError(f"{cfg.riot.api_key_env} missing")
+    riot = RiotClient(
+        key,
+        cfg.riot.platform,
+        cfg.riot.routing,
+        account_routing=getattr(cfg.riot, "account_routing", None),
+        cache_dir=Path(cfg.paths.cache_dir) / "riot",
+        archive_dir=archive_root(cfg),
+        account_puuid=puuid,
+    )
     if not puuid:
-        riot = RiotClient(
-            key,
-            cfg.riot.platform,
-            cfg.riot.routing,
-            account_routing=getattr(cfg.riot, "account_routing", None),
-            cache_dir=Path(cfg.paths.cache_dir) / "riot",
-        )
         puuid = riot.account_by_riot_id(cfg.riot.streamer_riot_id)["puuid"]
-    else:
-        riot = RiotClient(
-            key,
-            cfg.riot.platform,
-            cfg.riot.routing,
-            account_routing=getattr(cfg.riot, "account_routing", None),
-            cache_dir=Path(cfg.paths.cache_dir) / "riot",
-        )
+        riot.account_puuid = puuid
 
     # 3) matches within the VOD window (+/- slack)
     slack = 1800
@@ -119,22 +152,92 @@ def align_vod(
         count=100,
     )
 
+    # Explicit match ids (config `riot.extra_match_ids` / CLI `--match-id`) are
+    # merged in so archived or hand-supplied matches that Riot's index omits
+    # can still be aligned.
+    extra_ids = list(extra_match_ids or [])
+    extra_ids.extend(getattr(cfg.riot, "extra_match_ids", None) or [])
+    for mid in extra_ids:
+        mid = str(mid).strip()
+        if mid and mid not in ids:
+            ids.append(mid)
+
+    # Anything already archived inside the VOD window is aligned too: the
+    # archive is the durable record, and Riot's by-puuid index is exactly what
+    # drops matches (SG2_188469632).
+    archive = archive_root(cfg)
+    for entry in entries_in_window(
+        archive, anchor_ts - slack, anchor_ts + vod_duration + slack
+    ):
+        mid = str(entry.get("match_id") or "").strip()
+        if mid and mid not in ids:
+            ids.append(mid)
+
+    # Start-time overrides: config `riot.match_start_overrides` {match_id: ISO},
+    # plus whatever the CLI passed (already epoch seconds).
+    overrides: dict[str, float] = {}
+    for mid, value in as_mapping(getattr(cfg.riot, "match_start_overrides", None)).items():
+        parsed = _parse_start_override(value)
+        if parsed is not None:
+            overrides[str(mid)] = parsed
+    for mid, value in (game_start_overrides or {}).items():
+        parsed = _parse_start_override(value)
+        if parsed is not None:
+            overrides[str(mid)] = parsed
+    # `--game-start MATCH_ID=VOD_SECONDS`: the VOD time where that game's
+    # in-game 0:00 appears, converted once the anchor is known.
+    for mid, vod_seconds in (vod_start_overrides or {}).items():
+        try:
+            overrides[str(mid)] = anchor_ts + float(vod_seconds) - clock_offset_s
+        except (TypeError, ValueError):
+            continue
+
+    # Overrides also *discover* matches whose start Riot never recorded, as long
+    # as that start lands inside this VOD.
+    for mid, start_epoch in overrides.items():
+        if mid in ids:
+            continue
+        if -slack <= (start_epoch - anchor_ts + clock_offset_s) <= vod_duration + slack:
+            ids.append(mid)
+
+    # Loading offset used to *estimate* a start for client-only matches that
+    # never got a live clock sample (the client's gameCreation is the end of
+    # champ select, not 0:00). Measured spread on this account is ~20-110s.
+    loading_offset = float(getattr(cfg.riot, "loading_offset_s", 60.0) or 60.0)
+
     games: list[AlignedGame] = []
     for mid in ids:
-        match = riot.match(mid)
+        try:
+            match = riot.match(mid)
+        except Exception as exc:  # noqa: BLE001 - one bad id must not kill the VOD
+            print(f"  WARN skipping {mid}: {str(exc).split(':')[0]}")
+            continue
         info_m = match.get("info", {})
+        notes: list[str] = []
         gs = game_start_epoch(match)
+        start_source = "riot"
+        if mid in overrides:
+            gs = overrides[mid]
+            start_source = "override"
+        elif gs is None:
+            creation = info_m.get("gameCreation")
+            if creation:
+                gs = creation / 1000.0 + loading_offset
+                start_source = "estimated"
+                notes.append(
+                    f"start estimated from gameCreation +{loading_offset:.0f}s "
+                    f"(+/-30s); verify with probe_game_start.py"
+                )
         if gs is None:
+            print(f"  WARN skipping {mid}: no usable game start")
             continue
         p = participant(match, puuid)
         dur = float(info_m.get("gameDuration", 0))
-        start = gs - anchor_ts
+        start = gs - anchor_ts + clock_offset_s
         end = start + dur
         inside = (start >= -5) and (end <= vod_duration + 5)
-        notes: list[str] = []
-        conf = 0.55
         if inside:
-            conf = 0.75
+            conf = 0.75 if start_source == "riot" else 0.6
         else:
             notes.append("outside VOD bounds (possible trim)")
             conf = 0.35
@@ -163,6 +266,34 @@ def align_vod(
     trimmed_end = any(g.vod_end_s > vod_duration + 10 for g in games)
     needs_review = trimmed_start or trimmed_end or any(g.notes for g in games)
 
+    # 4) coverage report: large stretches of VOD with no Riot match are a sign
+    # of a data gap (missing match) or an edited VOD. Warn instead of silently
+    # clipping nothing / the wrong game.
+    coverage_warnings: list[str] = []
+    min_gap = 480.0
+    inside = [g for g in games if g.inside_vod]
+    if inside and inside[0].vod_start_s > min_gap:
+        coverage_warnings.append(
+            f"no Riot match covers VOD 0-{inside[0].vod_start_s:.0f}s "
+            f"({inside[0].vod_start_s:.0f}s gap)"
+        )
+    for prev, nxt in zip(inside, inside[1:]):
+        gap = nxt.vod_start_s - prev.vod_end_s
+        if gap > min_gap:
+            coverage_warnings.append(
+                f"no Riot match covers VOD {prev.vod_end_s:.0f}-{nxt.vod_start_s:.0f}s "
+                f"({gap:.0f}s gap)"
+            )
+    if inside and vod_duration - inside[-1].vod_end_s > min_gap:
+        coverage_warnings.append(
+            f"no Riot match covers VOD {inside[-1].vod_end_s:.0f}-{vod_duration:.0f}s "
+            f"({vod_duration - inside[-1].vod_end_s:.0f}s gap)"
+        )
+    for warning in coverage_warnings:
+        print(f"  WARNING: {warning}")
+    if coverage_warnings:
+        needs_review = True
+
     return MatchMap(
         vod_path=vod_path,
         vod_duration_s=vod_duration,
@@ -172,6 +303,8 @@ def align_vod(
         trimmed_start=trimmed_start,
         trimmed_end=trimmed_end,
         needs_review=needs_review,
+        clock_offset_s=round(clock_offset_s, 2),
+        coverage_warnings=coverage_warnings,
     )
 
 
@@ -188,6 +321,8 @@ def save_match_map(cfg: Config, match_map: MatchMap, name: str = "match_map.json
                 "trimmed_start": match_map.trimmed_start,
                 "trimmed_end": match_map.trimmed_end,
                 "needs_review": match_map.needs_review,
+                "clock_offset_s": match_map.clock_offset_s,
+                "coverage_warnings": match_map.coverage_warnings,
                 "games": [asdict(g) for g in match_map.games],
             },
             indent=2,

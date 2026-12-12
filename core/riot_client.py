@@ -1,4 +1,12 @@
-"""Minimal Riot Games Match-v5 / Account-v1 client with on-disk caching."""
+"""Minimal Riot Games Match-v5 / Account-v1 client with on-disk caching.
+
+Matches live in two layers:
+
+* ``cache_dir`` -- volatile, disposable cache of whatever the API returned.
+* ``archive_dir`` -- permanent local archive (``core.riot_archive``), read
+  *before* the network so matches that later vanish from the API (SEA data
+  gaps, client history roll-off) still align and clip weeks later.
+"""
 from __future__ import annotations
 
 import json
@@ -7,6 +15,8 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 import requests
+
+from .riot_archive import archive_root, load_match, load_timeline, save_match, save_timeline
 
 QUEUE_NAMES = {
     400: "Normal Draft",
@@ -32,16 +42,22 @@ class RiotClient:
         routing: str = "sea",
         account_routing: str | None = None,
         cache_dir: str | Path | None = None,
+        archive_dir: str | Path | None = None,
+        account_puuid: str | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("RIOT_API_KEY is missing")
         self.key = api_key
+        self.account_puuid = account_puuid
         self.platform = platform
         self.routing = routing
         self.account_routing = account_routing or routing
         self.cache_dir = Path(cache_dir) if cache_dir else None
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.archive_dir = archive_root(archive_dir) if archive_dir else None
+        if self.archive_dir:
+            self.archive_dir.mkdir(parents=True, exist_ok=True)
         self.session = requests.Session()
         self.session.headers.update({"X-Riot-Token": api_key, "Accept": "application/json"})
 
@@ -134,20 +150,67 @@ class RiotClient:
             return merged
         return fetch(int(queue))
 
-    def match(self, match_id: str) -> dict:
-        cached = self._read_cache("matches", match_id)
-        if cached is not None:
-            return cached
-        data = self._get(f"https://{self.routing}.api.riotgames.com/lol/match/v5/matches/{match_id}")
-        self._write_cache("matches", match_id, data)
+    def match(self, match_id: str, refresh: bool = False) -> dict:
+        archived = load_match(self.archive_dir, match_id) if self.archive_dir else None
+        # A client-captured match may lack a trustworthy start time; try Riot
+        # once more so the archive entry gets upgraded instead of frozen.
+        archived_complete = bool(
+            archived
+            and archived.get("info", {}).get("gameStartTimestamp")
+            and archived.get("info", {}).get("gameStartSource") == "riot"
+        )
+        if archived is not None and archived_complete and not refresh:
+            return archived
+        try:
+            cached = None if refresh else self._read_cache("matches", match_id)
+            if cached is None:
+                data = self._get(
+                    f"https://{self.routing}.api.riotgames.com/lol/match/v5/matches/{match_id}"
+                )
+                self._write_cache("matches", match_id, data)
+            else:
+                data = cached
+        except RiotError:
+            if archived is not None:
+                return archived
+            raise
+        if self.archive_dir:
+            save_match(self.archive_dir, data, source="riot", account_puuid=self.account_puuid)
+        return data
+
+    def fetch_match(self, match_id: str, use_cache: bool = True) -> dict:
+        """Fetch a match without the archive fallback.
+
+        ``match()`` returns an archived copy when Riot fails, which is what
+        playback wants.  The archiver needs the opposite: a hard failure so it
+        can tell "Riot finally has this match" from "Riot still 404s it".
+        """
+        cached = self._read_cache("matches", match_id) if use_cache else None
+        if cached is None:
+            data = self._get(
+                f"https://{self.routing}.api.riotgames.com/lol/match/v5/matches/{match_id}"
+            )
+            self._write_cache("matches", match_id, data)
+        else:
+            data = cached
+        if self.archive_dir:
+            save_match(self.archive_dir, data, source="riot", account_puuid=self.account_puuid)
         return data
 
     def timeline(self, match_id: str) -> dict:
+        if self.archive_dir:
+            archived = load_timeline(self.archive_dir, match_id)
+            if archived is not None:
+                return archived
         cached = self._read_cache("timelines", match_id)
         if cached is not None:
+            if self.archive_dir:
+                save_timeline(self.archive_dir, match_id, cached, source="riot")
             return cached
         data = self._get(f"https://{self.routing}.api.riotgames.com/lol/match/v5/matches/{match_id}/timeline")
         self._write_cache("timelines", match_id, data)
+        if self.archive_dir:
+            save_timeline(self.archive_dir, match_id, data, source="riot")
         return data
 
 

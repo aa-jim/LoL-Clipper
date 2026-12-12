@@ -23,6 +23,17 @@ def _ns(obj: Any) -> Any:
     return obj
 
 
+def as_mapping(obj: Any) -> dict:
+    """Return a plain dict for config values (YAML maps become namespaces)."""
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return dict(obj)
+    if isinstance(obj, SimpleNamespace):
+        return {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+    return {}
+
+
 class Config:
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path else PROJECT_ROOT / "config.yaml"
