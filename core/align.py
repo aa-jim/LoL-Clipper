@@ -15,7 +15,7 @@ from typing import Any, Optional
 
 from .config_loader import Config, as_mapping
 from .ffmpeg_utils import ffprobe_media
-from .riot_archive import archive_root, entries_in_window
+from .riot_archive import archive_root, entries_in_window, list_entries, load_match
 from .riot_client import RiotClient, game_start_epoch, participant
 from .youtube_client import get_actual_start
 
@@ -200,10 +200,26 @@ def align_vod(
         if -slack <= (start_epoch - anchor_ts + clock_offset_s) <= vod_duration + slack:
             ids.append(mid)
 
-    # Loading offset used to *estimate* a start for client-only matches that
-    # never got a live clock sample (the client's gameCreation is the end of
-    # champ select, not 0:00). Measured spread on this account is ~20-110s.
+    # Also sweep archived matches that lack a start time but whose
+    # gameCreation falls inside the VOD window. Riot's by-puuid index can
+    # omit these (SG2_188469632), so the archive is the only record.
     loading_offset = float(getattr(cfg.riot, "loading_offset_s", 60.0) or 60.0)
+    for entry in list_entries(archive):
+        mid = str(entry.get("match_id") or "").strip()
+        if not mid or mid in ids:
+            continue
+        # matches that already have a start time are handled by entries_in_window
+        if entry.get("game_start_utc"):
+            continue
+        doc = load_match(archive, mid)
+        if not doc:
+            continue
+        creation = (doc.get("info") or {}).get("gameCreation")
+        if not creation:
+            continue
+        est_start = creation / 1000.0 + loading_offset
+        if anchor_ts - slack <= est_start <= anchor_ts + vod_duration + slack:
+            ids.append(mid)
 
     games: list[AlignedGame] = []
     for mid in ids:

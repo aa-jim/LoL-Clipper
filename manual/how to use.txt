@@ -96,6 +96,7 @@ Useful options:
 - --top 5            = render top N clips total
 - --per-game 2       = find multiple candidate moments per game
 - --compilation      = merge rendered clips into one compilation video (saved in the VOD's output folder)
+- --compilation-only = build ONLY the best-of compilation (skip individual clip files)
 - --all              = render one clip for every aligned game
 - --encoder h264_amf = use AMD encoder (faster on supported PCs)
                       (default is libx264)
@@ -189,6 +190,7 @@ C. Fill in the fields
    - No captions: check this to skip captions (faster)
 
    - Build compilation (merge rendered clips): check to merge selected clips into one compilation MP4
+   - Compilation only: check to skip individual clip files and output only the best-of compilation
    - Compilation filename (optional): name for the merged compilation file (saved in the VOD's output folder)
 
 D. Buttons

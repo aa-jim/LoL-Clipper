@@ -101,6 +101,8 @@ riot:
   extra_match_ids: []           # match ids to align even if Riot's by-puuid list omits them (e.g. SG2_188469632)
   match_start_overrides:        # exact starts for client-only matches (ISO UTC of in-game 0:00 per Riot semantics)
     SG2_188469632: "2026-12-07T22:10:12Z"   # Day 2 19/3/2 Caitlyn; clock read at VOD 1900=2:35 -> 0:00 @ 1745s
+    SG2_189480217: "2026-12-12T19:11:36Z"   # Day 5 14/1/4 Aatrox; derived from VOD clues (unstoppable 14:10-14:20, 1v4 triple 21:15-21:50) => 0:00 @ VOD 72s
+    SG2_189485765: "2026-12-12T20:19:12Z"   # Day 5 8/2/2 Aatrox; gameCreation+offset estimate => 0:00 @ VOD 4128s (confirm with probe for exact)
   cache_minutes: 1440
 
 youtube:

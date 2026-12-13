@@ -5,6 +5,7 @@ Usage:
   python scripts/cli.py curate <vod> <youtube> [--window 45] [--top 5]
   python scripts/cli.py render <vod> <youtube> [--window 45] [--all] [--top 1]
                                                 [--no-captions] [--tracking|--no-tracking]
+                                                [--compilation] [--compilation-mode best-of|concat]
 
 v2 change: render now pulls MULTIPLE highlights per game (core.highlights.
 find_highlights -- spree/multikill-aware) instead of exactly one, flattens
@@ -12,6 +13,19 @@ them across all aligned games, then ranks/selects --top N (or --all) from
 that flattened pool. Previously "--top 5" could never return more than
 len(games) clips even if a single game had several great moments; now a
 single game's quadra kill AND legendary streak can both make the cut.
+
+v3 change: --compilation now defaults to "best-of" mode -- instead of simply
+stitching together the --top N full-length rendered clips, it independently
+selects the best-ranked highlights across the WHOLE VOD (not limited by
+--top), trims each one down to a short peak-centered window (not the full
+pre-roll+payoff render window), and fits them into a target total duration
+(--compilation-duration, default 50s) with a clip-count range
+(--compilation-min-clips/--compilation-max-clips) and a per-clip length range
+(--compilation-clip-min-s/--compilation-clip-max-s). When the target doesn't
+divide evenly across an allowed clip count, the picker adds or drops a clip
+rather than squeezing/stretching clip length past its clamp (ties prefer more,
+shorter clips). The old behaviour -- concatenate the already-rendered --top N
+clips as-is, full length -- is still available via --compilation-mode concat.
 """
 from __future__ import annotations
 
@@ -174,7 +188,9 @@ def _render_one(cfg, vod: str, youtube: str | None, args) -> int:
         return 1
 
     # Rank the flattened pool by value (falls back to old tie-breakers), then
-    # select top N across the WHOLE VOD, or every pick with --all.
+    # select top N across the WHOLE VOD, or every pick with --all. This sorted
+    # `picks` pool (full, un-sliced) is also what --compilation best-of mode
+    # draws from, so a compilation isn't limited by --top.
     picks.sort(key=lambda x: (x[1].value, x[1].multikill, x[1].my_kills_in_window, x[1].kills), reverse=True)
     selected = picks if args.all else picks[: max(1, args.top)]
 
@@ -185,87 +201,127 @@ def _render_one(cfg, vod: str, youtube: str | None, args) -> int:
         track_on = False
 
     crop_mode = getattr(args, "crop_mode", None)
+    compilation_only = bool(getattr(args, "compilation_only", False))
+    compilation_requested = bool(getattr(args, "compilation", False)) or compilation_only
+    compilation_mode = getattr(args, "compilation_mode", "best-of")
+    if compilation_only and compilation_mode == "concat":
+        print("  ERROR: --compilation-only requires --compilation-mode best-of (concat needs rendered clips).")
+        return 1
+
     rendered: list[Path] = []
-    for g, hl, champ, match, timeline in selected:
-        dur = hl.end_s - hl.start_s
-        out = clip_output_path(
-            base_out, vod, match_no.get(id(g), 0),
-            g.match_id, champ, hl.best_label, dur,
-        )
-        print(f"rendering {out.name} ({hl.start_s:.0f}s + {dur:.0f}s) ...")
+    if not compilation_only:
+        for g, hl, champ, match, timeline in selected:
+            dur = hl.end_s - hl.start_s
+            out = clip_output_path(
+                base_out, vod, match_no.get(id(g), 0),
+                g.match_id, champ, hl.best_label, dur,
+                start_s=hl.start_s,
+            )
+            print(f"rendering {out.name} ({hl.start_s:.0f}s + {dur:.0f}s) ...")
 
-        track_keyframes = None
-        if track_on:
-            info = ffprobe_media(cfg.ffprobe_path(), vod)
-            src_w, src_h = int(info["width"]), int(info["height"])
-            panel_w, panel_h = [int(x) for x in cfg.layout.gameplay_panel]
-            clarity = bool(cfg.layout.clarity_zoom)
-            _, _, cw, ch = compute_game_crop(src_w, src_h, panel_w, panel_h, clarity)
-            from core.track import motion_centroid_samples, smooth_motion_keyframes
-            from core.riot_client import kill_events
-            game_start_s = float(hl.game_time_start_s)
-            action_times = []
-            try:
-                for ev in kill_events(timeline):
-                    t_clip = float(ev.get("timestamp", 0)) / 1000.0 - game_start_s
-                    if -5.0 <= t_clip <= dur + 5.0:
-                        action_times.append(t_clip)
-            except Exception:
+            track_keyframes = None
+            if track_on:
+                info = ffprobe_media(cfg.ffprobe_path(), vod)
+                src_w, src_h = int(info["width"]), int(info["height"])
+                panel_w, panel_h = [int(x) for x in cfg.layout.gameplay_panel]
+                clarity = bool(cfg.layout.clarity_zoom)
+                _, _, cw, ch = compute_game_crop(src_w, src_h, panel_w, panel_h, clarity)
+                from core.track import motion_centroid_samples, smooth_motion_keyframes
+                from core.riot_client import kill_events
+                game_start_s = float(hl.game_time_start_s)
                 action_times = []
-            tr = getattr(cfg, "tracking", None)
-            mode = str(getattr(tr, "mode", "smart")) if tr else "smart"
-            samples = motion_centroid_samples(cfg.ffmpeg_path(), vod, hl.start_s, dur,
-                                              src_w, src_h, cw, ch, sample_fps=1.0,
-                                              action_times=action_times, mode=mode,
-                                              max_offset_x=float(getattr(tr, "max_offset_x", 140)),
-                                              max_offset_y=float(getattr(tr, "max_offset_y", 60)),
-                                              deadzone_x=float(getattr(tr, "deadzone_x", 28)),
-                                              deadzone_y=float(getattr(tr, "deadzone_y", 18)),
-                                              action_window_s=float(getattr(tr, "action_window_s", 6.0)))
-            if samples:
-                track_keyframes = smooth_motion_keyframes(samples, 0.0, float(dur), step=0.5)
-                print(f"  tracking: {len(track_keyframes)} keyframes (motion centroid, {len(samples)} samples, mode={mode}, actions={len(action_times)})")
-            else:
-                print("  tracking: no motion samples, falling back to static crop")
-
-        ass_path = None
-        if not args.no_captions and getattr(cfg.captions, "enabled", True):
-            try:
-                from core.caption_engine import make_captions
-                print("  transcribing for captions (first run downloads the model to D:) ...")
-                ass_path = make_captions(
-                    cfg, vod, hl.start_s, dur,
-                    out_path=Path(cfg.paths.work_dir) / f"captions_{g.match_id}_{int(hl.start_s)}.ass",
-                )
-                if ass_path is None:
-                    print("  captions: no speech detected in this window (skipping)")
+                try:
+                    for ev in kill_events(timeline):
+                        t_clip = float(ev.get("timestamp", 0)) / 1000.0 - game_start_s
+                        if -5.0 <= t_clip <= dur + 5.0:
+                            action_times.append(t_clip)
+                except Exception:
+                    action_times = []
+                tr = getattr(cfg, "tracking", None)
+                mode = str(getattr(tr, "mode", "smart")) if tr else "smart"
+                samples = motion_centroid_samples(cfg.ffmpeg_path(), vod, hl.start_s, dur,
+                                                  src_w, src_h, cw, ch, sample_fps=1.0,
+                                                  action_times=action_times, mode=mode,
+                                                  max_offset_x=float(getattr(tr, "max_offset_x", 140)),
+                                                  max_offset_y=float(getattr(tr, "max_offset_y", 60)),
+                                                  deadzone_x=float(getattr(tr, "deadzone_x", 28)),
+                                                  deadzone_y=float(getattr(tr, "deadzone_y", 18)),
+                                                  action_window_s=float(getattr(tr, "action_window_s", 6.0)))
+                if samples:
+                    track_keyframes = smooth_motion_keyframes(samples, 0.0, float(dur), step=0.5)
+                    print(f"  tracking: {len(track_keyframes)} keyframes (motion centroid, {len(samples)} samples, mode={mode}, actions={len(action_times)})")
                 else:
-                    print(f"  captions -> {ass_path}")
-            except Exception as exc:  # noqa: BLE001
-                print(f"  WARN captions skipped: {exc}")
-                ass_path = None
+                    print("  tracking: no motion samples, falling back to static crop")
 
-        if hl.notes:
-            print(f"  NOTE: {'; '.join(hl.notes)}")
+            ass_path = None
+            if not args.no_captions and getattr(cfg.captions, "enabled", True):
+                try:
+                    from core.caption_engine import make_captions
+                    print("  transcribing for captions (first run downloads the model to D:) ...")
+                    ass_path = make_captions(
+                        cfg, vod, hl.start_s, dur,
+                        out_path=Path(cfg.paths.work_dir) / f"captions_{g.match_id}_{int(hl.start_s)}.ass",
+                    )
+                    if ass_path is None:
+                        print("  captions: no speech detected in this window (skipping)")
+                    else:
+                        print(f"  captions -> {ass_path}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  WARN captions skipped: {exc}")
+                    ass_path = None
 
-        render_short(cfg, vod, hl.start_s, dur, out,
-                     ass_path=ass_path, hook_text=_hook_text(champ, hl),
-                     track_keyframes=track_keyframes,
-                     crop_mode=crop_mode,
-                     facecam_box=getattr(args, 'facecam_box', None))
-        print(f"  wrote {out}")
-        rendered.append(out)
+            if hl.notes:
+                print(f"  NOTE: {'; '.join(hl.notes)}")
 
-    if getattr(args, "compilation", False):
-        if len(rendered) < 2:
-            print("  compilation: need at least 2 clips, skipped")
+            render_short(cfg, vod, hl.start_s, dur, out,
+                         ass_path=ass_path, hook_text=_hook_text(champ, hl),
+                         track_keyframes=track_keyframes,
+                         crop_mode=crop_mode,
+                         facecam_box=getattr(args, 'facecam_box', None))
+            print(f"  wrote {out}")
+            rendered.append(out)
+    else:
+        print("  compilation-only: skipping individual clip renders")
+
+    if compilation_requested:
+        mode = compilation_mode
+        name = getattr(args, "compilation_name", None) or "compilation"
+        comp = vod_dir / f"{name}.mp4"
+        if mode == "concat":
+            if len(rendered) < 2:
+                print("  compilation: need at least 2 clips, skipped")
+            else:
+                from core.compile import concat_videos
+                print(f"compiling {len(rendered)} clips -> {comp.name} ...")
+                concat_videos(cfg, rendered, comp, reencode=True)
+                print(f"  wrote {comp}")
         else:
-            from core.compile import concat_videos
-            name = getattr(args, "compilation_name", None) or "compilation"
-            comp = vod_dir / f"{name}.mp4"
-            print(f"compiling {len(rendered)} clips -> {comp.name} ...")
-            concat_videos(cfg, rendered, comp, reencode=True)
-            print(f"  wrote {comp}")
+            # best-of: independently select + trim top-ranked highlights across
+            # the whole VOD to fit a target total duration. Draws from the FULL
+            # ranked `picks` pool (not just `selected`/--top), and skips
+            # captions/tracking for speed.
+            from core.compile import build_best_of_compilation
+            ranked_hls = [hl for (_g, hl, _champ, _match, _tl) in picks]
+            try:
+                out, chosen = build_best_of_compilation(
+                    cfg, vod, ranked_hls, comp,
+                    target_s=getattr(args, "compilation_duration", 50.0),
+                    min_clips=getattr(args, "compilation_min_clips", 3),
+                    max_clips=getattr(args, "compilation_max_clips", 10),
+                    clip_min_s=getattr(args, "compilation_clip_min_s", 4.0),
+                    clip_max_s=getattr(args, "compilation_clip_max_s", 12.0),
+                )
+            except ValueError as exc:
+                print(f"  compilation: {exc}")
+            else:
+                total = sum(p.duration_s for p in chosen)
+                print(f"compiling {len(chosen)} clip(s), ~{total:.1f}s total -> {comp.name}")
+                for p in chosen:
+                    label = getattr(p.source, "best_label", "") or ""
+                    tag = f" [{label}]" if label and label.lower() != "kill" else ""
+                    print(f"  {p.source.match_id}{tag} peak={p.peak_s:.1f}s "
+                          f"window={p.start_s:.1f}-{p.end_s:.1f}s ({p.duration_s:.1f}s)")
+                print(f"  wrote {out}")
     return 0
 
 
@@ -338,6 +394,30 @@ def build_parser() -> argparse.ArgumentParser:
                  "(for client-only matches with no Riot start time; repeatable)",
         )
 
+    def add_compilation(sp):
+        sp.add_argument("--compilation", action="store_true",
+                        help="Build a compilation from rendered/ranked clips")
+        sp.add_argument("--compilation-only", action="store_true",
+                        help="Build ONLY the compilation (skip rendering individual clips). "
+                             "Implies --compilation and requires --compilation-mode best-of.")
+        sp.add_argument("--compilation-name", default=None,
+                        help="Output name for --compilation (default: compilation)")
+        sp.add_argument("--compilation-mode", choices=["concat", "best-of"], default="best-of",
+                        help="concat = stitch the --top N full-length rendered clips as-is; "
+                             "best-of = independently pick top-ranked highlights across the whole "
+                             "VOD and trim each to a short peak window to fit "
+                             "--compilation-duration (default: best-of)")
+        sp.add_argument("--compilation-duration", type=float, default=50.0,
+                        help="Target total compilation length in seconds, best-of mode (default 50)")
+        sp.add_argument("--compilation-min-clips", type=int, default=3,
+                        help="Minimum number of clips in a best-of compilation (default 3)")
+        sp.add_argument("--compilation-max-clips", type=int, default=10,
+                        help="Maximum number of clips in a best-of compilation (default 10)")
+        sp.add_argument("--compilation-clip-min-s", type=float, default=4.0,
+                        help="Minimum length per clip in a best-of compilation, seconds (default 4)")
+        sp.add_argument("--compilation-clip-max-s", type=float, default=12.0,
+                        help="Maximum length per clip in a best-of compilation, seconds (default 12)")
+
     pa = sub.add_parser("align", help="Align Riot games to VOD timeline")
     add_common(pa)
     add_alignment(pa)
@@ -367,8 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--no-tracking", action="store_true")
     pr.add_argument("--crop-mode", choices=["center", "medium", "wide"], default=None,
                     help="Gameplay crop width (default: config layout.crop_mode)")
-    pr.add_argument("--compilation", action="store_true", help="Concatenate rendered clips into one video")
-    pr.add_argument("--compilation-name", default=None, help="Output name for --compilation (default: compilation)")
+    add_compilation(pr)
     pr.add_argument("--encoder", default=None, help="Override video encoder (e.g. libx264, h264_amf)")
     pr.add_argument("--facecam", default=None, help="Facecam box x,y,w,h in source pixels")
     pr.set_defaults(func=cmd_render)
@@ -387,6 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--no-tracking", action="store_true")
     pb.add_argument("--crop-mode", choices=["center", "medium", "wide"], default=None,
                     help="Gameplay crop width (default: config layout.crop_mode)")
+    add_compilation(pb)
     pb.add_argument("--encoder", default=None, help="Override video encoder (e.g. libx264, h264_amf)")
     pb.add_argument("--facecam", default=None, help="Facecam box x,y,w,h in source pixels")
     pb.set_defaults(func=cmd_batch)
