@@ -302,14 +302,45 @@ def _acquire_watch_lock(lock_path: Path) -> bool:
 
 
 def capture_live_start(cfg, lcu: LcuClient, log: Log) -> Optional[int]:
-    """Record the exact in-game 0:00 wall clock while a game is running."""
+    """Record the exact in-game 0:00 wall clock while a game is running.
+
+    Retries a few times because the LiveClient API (port 2999) may not be
+    reachable the instant the gameflow phase flips to InProgress.
+
+    Returns the client gameId on success, None when no usable clock sample
+    could be taken (client not in game, LiveClient port not up, etc.).
+    """
+    phase = ""
+    try:
+        phase = lcu.gameflow_phase()
+    except (LcuError, LcuNotFound):
+        pass
+    log(f"[live-start] phase={phase!r}")
+
     game_id = lcu.current_game_id()
     if not game_id:
+        log("[live-start] no current game id from gameflow session")
         return None
-    with LiveClient() as live:
-        game_time = live.game_time()
+    log(f"[live-start] game_id={game_id}")
+
+    game_time: Optional[float] = None
+    for attempt in range(5):
+        try:
+            with LiveClient() as live:
+                game_time = live.game_time()
+        except LcuError as exc:
+            log(f"[live-start] attempt {attempt + 1}: LiveClient not reachable ({exc})")
+            time.sleep(3)
+            continue
+        if game_time is not None:
+            break
+        log(f"[live-start] attempt {attempt + 1}: game_time None, retrying in 3s")
+        time.sleep(3)
+
     if game_time is None:
+        log(f"[live-start] could not read LiveClient game_time for game {game_id}")
         return None
+
     start = time.time() - game_time
     previous = get_live_start(cfg, game_id)
     if previous is None or abs(previous - start) > 5:
@@ -579,6 +610,10 @@ def main() -> int:
                         capture_live_start(cfg, client, log)
                         time.sleep(max(30, args.interval))
                         continue
+                    # log the non-game phase occasionally so we can see why
+                    # live-start capture isn't firing during a game
+                    if polls % 15 == 1:
+                        log(f"[watch] client connected, phase={phase!r} (not in-game)")
                     sweep = run_once(cfg, args, riot, log, lcu=client, open_client=False)
                     if sweep["captured"] or sweep["failed"] or sweep["upgraded"]:
                         log(

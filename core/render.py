@@ -33,8 +33,14 @@ def clip_output_path(
     champ: str | None,
     label: str | None,
     duration_s: float,
+    start_s: Optional[float] = None,
 ) -> Path:
-    """Folder layout B: <base>/<vod-stem>/<nn>_<match_id>_<champ>/<clip>.mp4."""
+    """Folder layout B: <base>/<vod-stem>/<nn>_<match_id>_<champ>/<clip>.mp4.
+
+    ``start_s`` is appended to the filename so multiple clips from the same
+    match/label/duration (e.g. two ``Legendary`` clips in one game) do not
+    overwrite each other.
+    """
     base = Path(base_dir)
     vod_stem = Path(vod_path).stem
     champ_safe = _safe_name(champ, "game")
@@ -47,6 +53,8 @@ def clip_output_path(
     if label_slug and label_slug.lower() != "kill":
         parts.append(label_slug)
     parts.append(f"{int(duration_s)}s")
+    if start_s is not None:
+        parts.append(f"@{int(start_s)}s")
     return out_dir / ("_".join(parts) + ".mp4")
 
 
