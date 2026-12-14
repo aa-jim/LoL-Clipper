@@ -35,6 +35,7 @@ from typing import Any, Optional
 
 INDEX_VERSION = 1
 LIVE_STARTS_FILE = "live_starts.json"
+LIVE_SAMPLES_FILE = "live_samples.json"
 
 
 def archive_root(target: Any) -> Path:
@@ -143,6 +144,103 @@ def get_live_start(root: Any, game_id: int | str) -> Optional[float]:
     return load_live_starts(root).get(str(game_id))
 
 
+# --- live samples -----------------------------------------------------------
+# ``live_starts.json`` is keyed by the client gameId, which the LCU sometimes
+# does not expose while a game is running (and older client patches 404 the
+# session endpoint entirely). ``live_samples.json`` is an append-only log of
+# every in-game 0:00 we have observed, so a post-game capture can still be
+# paired with its sample by ``gameCreation``.
+def live_samples_path(root: Any) -> Path:
+    return archive_root(root) / LIVE_SAMPLES_FILE
+
+
+def load_live_samples(root: Any) -> list[dict]:
+    raw = _read_json(live_samples_path(root)) or {}
+    samples = raw.get("samples") if isinstance(raw, dict) else raw
+    if not isinstance(samples, list):
+        return []
+    out: list[dict] = []
+    for item in samples:
+        if not isinstance(item, dict):
+            continue
+        try:
+            epoch = float(item.get("start_epoch"))
+        except (TypeError, ValueError):
+            continue
+        out.append({**item, "start_epoch": epoch})
+    return out
+
+
+def append_live_sample(
+    root: Any,
+    start_epoch: float,
+    game_id: int | str | None = None,
+    game_time: Optional[float] = None,
+) -> tuple[float, bool]:
+    """Log one live 0:00 observation; returns ``(epoch, was_new)``.
+
+    Repeated fast-poll calls during the same game recompute the same start
+    within ~1s, so a sample within 3s of an existing one is treated as the same
+    observation and not appended twice.
+    """
+    start_epoch = round(float(start_epoch), 3)
+    samples = load_live_samples(root)
+    gid = str(game_id) if game_id not in (None, "", 0, "0") else None
+    for item in samples:
+        if abs(float(item["start_epoch"]) - start_epoch) <= 3.0:
+            if gid and not item.get("game_id"):
+                item["game_id"] = gid
+                _write_json(live_samples_path(root), {"version": 1, "samples": samples})
+            return float(item["start_epoch"]), False
+    samples.append(
+        {
+            "game_id": gid,
+            "start_epoch": start_epoch,
+            "game_time": game_time,
+            "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    )
+    _write_json(live_samples_path(root), {"version": 1, "samples": samples})
+    return start_epoch, True
+
+
+def find_live_start(
+    root: Any,
+    game_id: int | str | None = None,
+    creation_ms: Optional[int] = None,
+) -> Optional[float]:
+    """Best live 0:00 sample for a game.
+
+    Exact gameId match first. Otherwise pair by ``gameCreation``: the in-game
+    0:00 is always after creation and well within 10 minutes of it, and only
+    one game runs at a time, so the earliest candidate in that window is the
+    game's own sample.
+    """
+    if game_id not in (None, "", 0, "0"):
+        exact = get_live_start(root, game_id)
+        if exact is not None:
+            return exact
+        keyed = [
+            float(item["start_epoch"])
+            for item in load_live_samples(root)
+            if str(item.get("game_id") or "") == str(game_id)
+        ]
+        if keyed:
+            return min(keyed)
+    if creation_ms is None:
+        return None
+    try:
+        creation = float(creation_ms) / 1000.0
+    except (TypeError, ValueError):
+        return None
+    candidates = [
+        float(item["start_epoch"])
+        for item in load_live_samples(root)
+        if creation - 5.0 <= float(item["start_epoch"]) <= creation + 600.0
+    ]
+    return min(candidates) if candidates else None
+
+
 def match_id_for_game_id(game_id: int | str, platform: str = "sg2") -> str:
     return f"{str(platform).upper()}_{game_id}"
 
@@ -213,12 +311,14 @@ def save_match(
     if account_puuid:
         match.setdefault("metadata", {})["accountPuuid"] = account_puuid
     info = match.setdefault("info", {})
-    if not info.get("gameStartTimestamp"):
-        live = get_live_start(root, info.get("gameId"))
-        if live:
-            info["gameStartTimestamp"] = int(round(live * 1000))
-            info["gameStartSource"] = "live"
-    elif info.get("gameStartSource") is None:
+    # A live sample is the true in-game 0:00 (measured from the game's own
+    # clock), so it beats Riot's loading-screen timestamp when both exist.
+    # Manual overrides (source "override") stay authoritative.
+    live = find_live_start(root, info.get("gameId"), info.get("gameCreation"))
+    if live and info.get("gameStartSource") != "override":
+        info["gameStartTimestamp"] = int(round(live * 1000))
+        info["gameStartSource"] = "live"
+    elif info.get("gameStartTimestamp") and info.get("gameStartSource") is None:
         info["gameStartSource"] = "riot"
     _write_json(match_path(root, mid), match)
     _update_index(root, mid, _entry_for(match, source, account_puuid))

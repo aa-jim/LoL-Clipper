@@ -17,7 +17,7 @@ from .config_loader import Config, as_mapping
 from .ffmpeg_utils import ffprobe_media
 from .riot_archive import archive_root, entries_in_window, list_entries, load_match
 from .riot_client import RiotClient, game_start_epoch, participant
-from .youtube_client import get_actual_start
+from .youtube_client import get_actual_start, parse_video_id
 
 
 @dataclass
@@ -53,6 +53,29 @@ def _iso(epoch: Optional[float]) -> Optional[str]:
     if epoch is None:
         return None
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+def _stream_clock_offset(cfg: Config, youtube_ref: Optional[str]) -> Optional[float]:
+    """Per-stream clock offset (``riot.clock_offset_by_stream[<video id>]``).
+
+    Loading time varies between streams (Day 2/3 measured ~11s, Day 6 ~6.3s),
+    so a per-VOD value beats the global constant when one has been measured
+    from the HUD clock.
+    """
+    if not youtube_ref:
+        return None
+    try:
+        video_id = parse_video_id(youtube_ref)
+    except ValueError:
+        return None
+    mapping = as_mapping(getattr(cfg.riot, "clock_offset_by_stream", None))
+    raw = mapping.get(video_id)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_start_override(value: Any) -> Optional[float]:
@@ -92,10 +115,15 @@ def align_vod(
 
     # The in-game clock starts ~10-12s after Riot's `gameStartTimestamp`
     # (loading/connection time), so naive mapping is always a few seconds
-    # early and clips cut the payoff. Config/CLI override wins; default 0
-    # keeps old behaviour for callers that pass an explicit value.
+    # early and clips cut the payoff. An explicit caller value wins, then a
+    # measured per-stream offset, then the global config default.
     if clock_offset_s is None:
-        clock_offset_s = getattr(cfg.riot, "clock_offset_s", None)
+        stream_offset = _stream_clock_offset(cfg, youtube_ref)
+        clock_offset_s = (
+            stream_offset
+            if stream_offset is not None
+            else getattr(cfg.riot, "clock_offset_s", None)
+        )
     try:
         clock_offset_s = float(clock_offset_s or 0.0)
     except (TypeError, ValueError):
@@ -231,7 +259,12 @@ def align_vod(
         info_m = match.get("info", {})
         notes: list[str] = []
         gs = game_start_epoch(match)
-        start_source = "riot"
+        # Where the start came from decides the offset: `live` (captured from
+        # the in-game clock) and `estimated` (gameCreation + loading_offset)
+        # are already true in-game 0:00, so they must NOT get clock_offset_s
+        # added on top. Riot's gameStartTimestamp is the loading-screen end and
+        # does need it.
+        start_source = str(info_m.get("gameStartSource") or "riot")
         if mid in overrides:
             gs = overrides[mid]
             start_source = "override"
@@ -249,7 +282,8 @@ def align_vod(
             continue
         p = participant(match, puuid)
         dur = float(info_m.get("gameDuration", 0))
-        start = gs - anchor_ts + clock_offset_s
+        effective_offset = 0.0 if start_source in ("live", "estimated") else clock_offset_s
+        start = gs - anchor_ts + effective_offset
         end = start + dur
         inside = (start >= -5) and (end <= vod_duration + 5)
         if inside:

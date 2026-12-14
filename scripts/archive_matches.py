@@ -20,6 +20,48 @@ What the watcher records
   you are in a game (the client never stores it, Riot sometimes has no data)
 * a later upgrade from Match-V5 when Riot's index catches up
 
+2026-12-14 hardening
+---------------------
+Two bugs were found from a real archive with several ``start=None`` entries
+that had full KDA (meaning the post-game client capture worked fine, but the
+*live* 0:00 sample never landed):
+
+1. ``capture_live_start`` only tried the Live Client Data API (port 2999) for
+   a fixed 5 attempts / ~15s total, once per watch-loop iteration. If the
+   loading screen took longer than that to bring port 2999 up -- common on a
+   slow PC or a laggy champ-select -> loading transition -- that poll cycle
+   was wasted and the watcher then slept a full ``--interval`` (120s default)
+   before trying again. For a short game, a couple of unlucky misses in a row
+   means 0:00 is never captured.
+   Fix: ``capture_live_start`` now retries for a time BUDGET (default 90s)
+   instead of a fixed attempt count, and is idempotent (checks
+   ``get_live_start`` first) so calling it again costs nothing.
+
+2. The watch loop slept the full ``--interval`` after every InProgress poll
+   regardless of whether a sample was captured.
+   Fix: while InProgress and no sample has landed yet, the loop now re-polls
+   every ~10s (fast path) instead of waiting the full interval, and only
+   falls back to the normal interval once a sample is confirmed captured.
+
+3. A few of the oldest archive entries have ``champion=None`` AND ``dur=0``
+   (not just ``start=None``) -- that is a different failure: the client's
+   match-history *detail* endpoint was queried too early / returned an
+   incomplete payload (no ``participants``), and that incomplete shell got
+   archived permanently.
+   Fix: ``_capture_from_lcu`` now retries the detail fetch (a couple of times
+   with a short delay) if ``participants`` comes back empty before giving up
+   and archiving what it has.
+
+4. THE actual root cause for "start=None" (found 2026-12-14, Day 6): none of
+   the above ever ran. ``LcuClient.gameflow_session()`` called
+   ``/lol-gameflow/v1/gameflow-session``, which 404s on the live client, so
+   ``current_game_id()`` raised before port 2999 was ever polled. The log had
+   135 such errors and ``live_starts.json`` was ``{}`` -- not a single live
+   sample had ever been captured; matches that did have a start came from
+   Riot. Fix: use ``/lol-gameflow/v1/session`` (old path kept as fallback),
+   tolerate a missing game id, store samples in ``live_samples.json`` by wall
+   clock, and never let the 404 escape into the watch loop.
+
 Usage
 -----
     # always-on watcher (this is what the logon task runs)
@@ -58,6 +100,7 @@ from core.lcu import (
     normalize_timeline,
 )
 from core.riot_archive import (
+    append_live_sample,
     archive_root,
     get_live_start,
     has_timeline,
@@ -75,6 +118,25 @@ from core.riot_client import RiotClient, RiotError
 
 IN_PROGRESS_PHASES = {"InProgress", "Reconnect", "GameStart"}
 POST_GAME_PHASES = {"PreEndOfGame", "EndOfGame", "WaitingForStats"}
+
+# How long capture_live_start() will keep retrying the Live Client Data API
+# (port 2999) in ONE call before giving up and returning to the watch loop.
+# The watch loop itself fast-polls (see FAST_POLL_S) while InProgress and no
+# sample has landed yet, so the effective total retry window across several
+# watch-loop iterations is much longer than this single-call budget.
+LIVE_START_BUDGET_S = 90.0
+
+# Watch-loop poll interval while a game is InProgress and no live-start
+# sample has been captured for it yet. Deliberately short: port 2999 can take
+# anywhere from a few seconds to over a minute to come up after the client
+# reports InProgress, and missing that window used to cost a full
+# --interval (120s default) before the next try.
+FAST_POLL_S = 10.0
+
+# Retry budget for a client match-history "detail" fetch that came back
+# without participants (queried too early / client still writing history).
+DETAIL_RETRY_ATTEMPTS = 3
+DETAIL_RETRY_DELAY_S = 5.0
 
 
 # --- logging ----------------------------------------------------------------
@@ -217,6 +279,38 @@ def _capture_from_riot(
     return "riot"
 
 
+def _fetch_game_detail(lcu: LcuClient, game_id, log: Log) -> dict:
+    """Fetch one game's match-history detail, retrying if it comes back empty.
+
+    The client sometimes answers the detail endpoint with a payload that has
+    no ``participants`` yet (queried a moment too early, right as the game
+    finishes writing its own history). Archiving that shell permanently is
+    what produced entries like ``champion=None dur=0`` in the index. Retry a
+    few times with a short delay before giving up and returning whatever was
+    last fetched (so callers can still archive something rather than crash).
+    """
+    detail: dict = {}
+    for attempt in range(1, DETAIL_RETRY_ATTEMPTS + 1):
+        try:
+            detail = lcu.game(game_id) or {}
+        except LcuNotFound as exc:
+            log(f"    lcu detail unavailable ({exc})")
+            return detail
+        except LcuError as exc:
+            log(f"    lcu detail error ({exc})")
+            return detail
+        if detail.get("participants"):
+            return detail
+        if attempt < DETAIL_RETRY_ATTEMPTS:
+            log(f"    lcu detail for {game_id} has no participants yet "
+                f"(attempt {attempt}/{DETAIL_RETRY_ATTEMPTS}), retrying in "
+                f"{DETAIL_RETRY_DELAY_S:.0f}s ...")
+            time.sleep(DETAIL_RETRY_DELAY_S)
+    log(f"    WARN: lcu detail for {game_id} still has no participants after "
+        f"{DETAIL_RETRY_ATTEMPTS} attempts; archiving what we have")
+    return detail
+
+
 def _capture_from_lcu(
     lcu: LcuClient,
     root: Path,
@@ -229,14 +323,10 @@ def _capture_from_lcu(
     match_id = _match_id_for(game, cfg.riot.platform)
     detail = game
     # The list entry is usually complete; fetch the detail endpoint when the
-    # list payload is missing the fields alignment needs.
+    # list payload is missing the fields alignment needs. Retries internally
+    # if the detail endpoint itself comes back without participants.
     if not detail.get("participants"):
-        try:
-            detail = lcu.game(game_id) or detail
-        except LcuNotFound as exc:
-            log(f"    lcu detail unavailable ({exc})")
-        except LcuError as exc:
-            log(f"    lcu detail error ({exc})")
+        detail = _fetch_game_detail(lcu, game_id, log) or detail
 
     names = ensure_names(cfg, client=lcu)
     normalized = normalize_game(
@@ -301,55 +391,71 @@ def _acquire_watch_lock(lock_path: Path) -> bool:
     return True
 
 
-def capture_live_start(cfg, lcu: LcuClient, log: Log) -> Optional[int]:
+def capture_live_start(
+    cfg, lcu: LcuClient, log: Log, max_wait_s: float = LIVE_START_BUDGET_S
+) -> Optional[float]:
     """Record the exact in-game 0:00 wall clock while a game is running.
 
-    Retries a few times because the LiveClient API (port 2999) may not be
-    reachable the instant the gameflow phase flips to InProgress.
+    Retries the Live Client Data API (port 2999) for up to ``max_wait_s``
+    seconds -- NOT a fixed attempt count -- because port 2999 can take well
+    over the old 15s budget to come up after the client reports InProgress,
+    especially on a slow loading screen.
 
-    Returns the client gameId on success, None when no usable clock sample
-    could be taken (client not in game, LiveClient port not up, etc.).
+    A game id is optional: the LCU session endpoint is not reliable in every
+    client patch, and the sample is stored in ``live_samples.json`` by wall
+    clock regardless, then paired with the match via ``gameCreation`` when the
+    post-game capture lands.
+
+    Returns the captured 0:00 epoch (existing samples count too), or None when
+    nothing could be read within the budget -- callers should retry soon rather
+    than treat None as permanent.
     """
-    phase = ""
+    game_id: Optional[int] = None
     try:
-        phase = lcu.gameflow_phase()
-    except (LcuError, LcuNotFound):
-        pass
-    log(f"[live-start] phase={phase!r}")
+        game_id = lcu.current_game_id()
+    except (LcuError, LcuNotFound) as exc:
+        log(f"[live-start] no game id yet ({exc}); sampling by wall clock")
+    else:
+        if game_id:
+            existing = get_live_start(cfg, game_id)
+            if existing is not None:
+                return existing
+    if game_id:
+        log(f"[live-start] game_id={game_id}")
 
-    game_id = lcu.current_game_id()
-    if not game_id:
-        log("[live-start] no current game id from gameflow session")
-        return None
-    log(f"[live-start] game_id={game_id}")
-
-    game_time: Optional[float] = None
-    for attempt in range(5):
+    deadline = time.time() + max_wait_s
+    attempt = 0
+    while time.time() < deadline:
+        attempt += 1
+        game_time: Optional[float] = None
         try:
             with LiveClient() as live:
                 game_time = live.game_time()
         except LcuError as exc:
-            log(f"[live-start] attempt {attempt + 1}: LiveClient not reachable ({exc})")
+            log(f"[live-start] attempt {attempt}: LiveClient not reachable ({exc})")
             time.sleep(3)
             continue
-        if game_time is not None:
-            break
-        log(f"[live-start] attempt {attempt + 1}: game_time None, retrying in 3s")
-        time.sleep(3)
+        if game_time is None:
+            if attempt == 1 or attempt % 5 == 0:
+                log(f"[live-start] attempt {attempt}: game_time not available yet")
+            time.sleep(3)
+            continue
 
-    if game_time is None:
-        log(f"[live-start] could not read LiveClient game_time for game {game_id}")
-        return None
+        start = time.time() - game_time
+        stored, is_new = append_live_sample(cfg, start, game_id, game_time)
+        if game_id:
+            set_live_start(cfg, game_id, stored)
+        if is_new:
+            log(
+                f"  live start {game_id or '(unknown id)'}: 0:00 at "
+                f"{datetime.fromtimestamp(stored, tz=timezone.utc).isoformat()} "
+                f"(gameTime {game_time:.0f}s, attempt {attempt})"
+            )
+        return stored
 
-    start = time.time() - game_time
-    previous = get_live_start(cfg, game_id)
-    if previous is None or abs(previous - start) > 5:
-        set_live_start(cfg, game_id, start)
-        log(
-            f"  live start {game_id}: 0:00 at {datetime.fromtimestamp(start, tz=timezone.utc).isoformat()} "
-            f"(gameTime {game_time:.0f}s)"
-        )
-    return game_id
+    log(f"[live-start] could not read LiveClient game_time for game {game_id} "
+        f"after {attempt} attempt(s)/{max_wait_s:.0f}s -- will retry on next poll")
+    return None
 
 
 # --- one pass ---------------------------------------------------------------
@@ -607,8 +713,19 @@ def main() -> int:
                     except (LcuError, LcuNotFound):
                         phase = ""
                     if phase in IN_PROGRESS_PHASES:
-                        capture_live_start(cfg, client, log)
-                        time.sleep(max(30, args.interval))
+                        try:
+                            got_start = capture_live_start(cfg, client, log)
+                        except Exception as exc:  # noqa: BLE001 - keep sampling
+                            log(f"[live-start] error: {type(exc).__name__}: {exc}")
+                            got_start = None
+                        # Fast-poll while we still don't have a 0:00 sample:
+                        # the old code waited a full --interval (120s) after
+                        # every attempt, which is how a short/unlucky game
+                        # could end before a second try ever happened.
+                        if got_start is not None:
+                            time.sleep(max(30, args.interval))
+                        else:
+                            time.sleep(FAST_POLL_S)
                         continue
                     # log the non-game phase occasionally so we can see why
                     # live-start capture isn't firing during a game

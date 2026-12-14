@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core.align import _stream_clock_offset
 from core.config_loader import load_config
 from core.ffmpeg_utils import run
 from core.youtube_client import get_actual_start
@@ -92,7 +93,9 @@ def main() -> int:
         if anchor is None:
             print("WARN: could not resolve the YouTube stream start; no ISO override printed")
             return 0
-        offset = float(getattr(cfg.riot, "clock_offset_s", 0.0) or 0.0)
+        offset = _stream_clock_offset(cfg, args.youtube)
+        if offset is None:
+            offset = float(getattr(cfg.riot, "clock_offset_s", 0.0) or 0.0)
         game_start = anchor.timestamp() + (start - offset)
         iso = datetime.fromtimestamp(game_start, tz=timezone.utc).isoformat(timespec="seconds")
         print(f"anchor {anchor.isoformat()} (clock_offset {offset:+.1f}s)")
