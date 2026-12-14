@@ -182,3 +182,20 @@
 
 ### Next
 - User visual check of the two Day 2 clips; confirm new folder layout on the next real render.
+
+## 2026-12-14 — Day 6 recovery + live-start root cause
+### Done
+- Recovered exact starts for the two Day 6 19-kill games that had no start (Match-V5 still returns HTTP 404 for `SG2_189692004` and `SG2_189694157`; LCU archive had match + timeline only). Probed the VOD HUD clock twice per game: g1 465->2:00 / 885->7:00 (0:00 ~464.5s), g2 2112->1:59 / 2412->6:59 (1992.5s), g3 3927->1:59 / 4227->6:59 (3807.5s), g4 5254->1:59 / 5554->6:59 (5134.5s).
+- Added both games to `riot.match_start_overrides` in `config.yaml`; added `riot.clock_offset_by_stream` (`F06HQ5H1edE: 6.3`, measured 6.1s/6.6s from the Riot-known games vs HUD clock) and made `core/align.py` use it.
+- Fixed `core/align.py` offset semantics: `live` and `estimated` starts are already true in-game 0:00 and no longer get `clock_offset_s` added; only Riot/override timestamps do. (The old fallback `gameCreation+60` was effectively +71s due to this.)
+- **Live-start root cause:** `LcuClient.gameflow_session()` called `/lol-gameflow/v1/gameflow-session`, which 404s (135 watcher errors since Dec 12, `live_starts.json` was `{}` — live sampling had never succeeded; today's "correct" matches came from Riot). Fixed endpoint to `/lol-gameflow/v1/session` (old path kept as fallback); `capture_live_start()` now tolerates a missing game id and samples by wall clock into append-only `live_samples.json`, dedupes repeated samples, never throws into the watch loop, and the watch loop fast-polls (10s) until a sample lands.
+- `save_match()` now prefers a live 0:00 sample (exact) over Riot's timestamp, except when a manual override exists; `find_live_start()` pairs by `gameId` then by `gameCreation` window. Restarted the running watcher so it loads the new code.
+
+### Verified
+- `archive_matches.py --apply-overrides` -> both starts set (override).
+- `cli.py align "Day 6..." F06HQ5H1edE` -> 4/4 inside: 464.7-1894.7, 1992.3-3382.3, 3807.2-5068.2, 5134.3-6543.3; `clock_offset=+6.3s needs_review=False`; no coverage warnings.
+- Rendered 45s wide/static/no-captions clips to `E:\LoL-Shorts\League of Legends - Day 6 [F06HQ5H1edE]\...` (both 19-kill games); `inspect_vod.py` PASS (1080x1920, 30fps, 45.0s, h264, audio); frames show `Ashborn is godlike!`, `Ashborn is legendary!`, and a triple-kill feed.
+- Unit checks: stream-offset lookup, live-sample dedupe/pairing by id/creation, save_match live-vs-riot-vs-override, LCU session new endpoint + fallback + both-missing.
+
+### Next
+- Confirm live capture on the user's next game (watcher log should show `live start ... 0:00 at ...` and `live_starts.json`/`live_samples.json` get an entry).

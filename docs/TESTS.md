@@ -105,3 +105,21 @@ Record real commands run and outcomes. Never record secret values.
 - [PASS] Path-layout smoke (no render): `clip_output_path('E:/LoL-Shorts','E:/LoL-VODs/League of Legends - Day 2 [bPH7VatSZtw].mp4',2,'SG2_188469632','Caitlyn','Triple Kill',45)` -> `E:\LoL-Shorts\League of Legends - Day 2 [bPH7VatSZtw]\02_SG2_188469632_Caitlyn\SG2_188469632_Caitlyn_TripleKill_45s.mp4`; no-label case -> `...\01_SG2_188467536_Caitlyn\SG2_188467536_Caitlyn_45s.mp4`; `vod_output_dir` -> `E:\LoL-Shorts\League of Legends - Day 2 [bPH7VatSZtw]`. Empty test folders removed after check.
 - [PASS] GUI build smoke: `from scripts.gui import build_ui; build_ui()` -> `UI BUILD OK` (Gradio accepted `info=` on inputs).
 - [NOT RUN] Full render into the new folder layout (path logic verified; next real render will confirm end-to-end).
+
+## Day 6 recovery + live-start fix (2026-12-14)
+- [PASS] Riot re-check (raw GET): `SG2_189692004` HTTP 404, `SG2_189694157` HTTP 404.
+- [PASS] VOD probe (YouTube `F06HQ5H1edE`, anchor `2026-12-13T20:43:01Z`, duration 6592.8s): clock crops at VOD 585=02:00, 885=07:00 -> 0:00 ~464.5s; 2112=01:59, 2412=06:59 -> 1992.5s; 3927=01:59, 4227=06:59 -> 3807.5s; 5254=01:59, 5554=06:59 -> 5134.5s. Images `temp/probe_g{1..4}_*.png`.
+- [PASS] Measured Day 6 clock offset vs Riot starts: 6.09s (`SG2_189689294`) and 6.57s (`SG2_189691860`) -> `clock_offset_by_stream.F06HQ5H1edE = 6.3`.
+- [PASS] `python -m py_compile core\align.py core\lcu.py core\riot_archive.py scripts\archive_matches.py scripts\probe_game_start.py` -> COMPILE OK.
+- [PASS] Inline unit checks: `_stream_clock_offset` -> 6.3 for id and URL, None for unknown; `append_live_sample` dedupes (1000.2, new) then (1000.2, dup); `find_live_start` by id / creation window / miss; `save_match` gives `riot` without sample, `live` with sample, keeps `override`; LCU stub: `/lol-gameflow/v1/session` -> id 189999, fallback old path -> 42, both missing -> `LCU 404`/`gameflow session not found`.
+- [PASS] Mocked `capture_live_start` (fake `LiveClient.gameTime()=42`, patched archive writers): with a game id -> `append(..., id=123, game_time=42)` + `set_live_start(123)`; with the session 404ing -> still `append(..., id=None)` and returns the 0:00 epoch. Start matched `now-42` within 0.1s.
+- [PASS] `python scripts\archive_matches.py --apply-overrides` -> `SG2_189692004` and `SG2_189694157` start set from override (2 applied, 0 missing).
+- [PASS] `python scripts\cli.py align "E:\LoL-VODs\League of Legends - Day 6 [F06HQ5H1edE].mp4" F06HQ5H1edE` -> 4 games: 464.7-1894.7, 1992.3-3382.3, 3807.2-5068.2, 5134.3-6543.3; `clock_offset=+6.3s needs_review=False`.
+- [PASS] `python scripts\cli.py curate ... F06HQ5H1edE --max-per-game 3 --top 12` -> top `[Legendary] SG2_189694157 6276-6321s 67.18`, `[Legendary] SG2_189692004 3139-3184s 52.31`.
+- [PASS] `python scripts\cli.py render ... F06HQ5H1edE --top 3 --max-per-game 3 --crop-mode wide --no-tracking --no-captions` -> `E:\LoL-Shorts\League of Legends - Day 6 [F06HQ5H1edE]\04_SG2_189694157_Aatrox\...@6275s.mp4`, `...@6374s.mp4`, `\02_SG2_189692004_Aatrox\...@3139s.mp4`.
+- [PASS] `python scripts\inspect_vod.py` on all 3 -> 1080x1920, 30fps, 45.0s, h264, has_audio=True.
+- [PASS] Frames `temp\day6_g2_payoff.jpg` (local 23s: `Ashborn is godlike!`), `temp\day6_g4_payoff.jpg` (local 22s: `Ashborn is legendary!`), `temp\day6_g4b_payoff.jpg` (triple-kill feed) confirm payoffs inside clips.
+- [PASS] Watcher restarted (killed old pythonw pair, launched `scripts\archive_watch.cmd`): log shows `watching every 120s`.
+
+### KNOWN
+- Live-start capture has not yet been observed in a real game after the endpoint fix (League client was closed); needs one live game to confirm the log line and `live_samples.json` entry.

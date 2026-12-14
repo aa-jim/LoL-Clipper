@@ -169,7 +169,21 @@ class LcuClient:
         return str(data).strip('"') if data is not None else ""
 
     def gameflow_session(self) -> dict:
-        return self.get("/lol-gameflow/v1/gameflow-session") or {}
+        """Current gameflow session.
+
+        The live endpoint is ``/lol-gameflow/v1/session``; an older build of
+        this project used ``/lol-gameflow/v1/gameflow-session``, which simply
+        404s. Try the real one first and keep the old path only as a fallback
+        so this works across client patches.
+        """
+        for path in ("/lol-gameflow/v1/session", "/lol-gameflow/v1/gameflow-session"):
+            try:
+                data = self.get(path)
+            except LcuNotFound:
+                continue
+            if isinstance(data, dict) and data:
+                return data
+        raise LcuNotFound("LCU gameflow session not found")
 
     def current_game_id(self) -> Optional[int]:
         """gameId of the game in progress/just finished, if the client knows it."""
